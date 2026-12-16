@@ -46,6 +46,20 @@ jobs:
           restore-keys: |
             build-cache-${{ matrix.cross_host }}-
 
+      # ★ 修复：工具链容器底座升到 Ubuntu 25.10 后，qemu-user-static 变成
+      #    虚拟包（实体在 qemu-user-binfmt），build.sh 第 137 行的旧包名会直接
+      #    报 "no installation candidate" 让 CI 死在编译前。
+      #    qemu 的作用仅是编完后用 qemu-arm-static 跑 ARM 二进制做冒烟测试，
+      #    编译本身不需要它。
+      - name: Fix qemu package name (newer Ubuntu base)
+        run: |
+          if grep -qF 'apt install -y "qemu-user-static"' build.sh; then
+            sed -i 's|apt install -y "qemu-user-static"|apt install -y qemu-user-binfmt qemu-user|' build.sh
+            echo "patched:"; grep -n 'qemu-user' build.sh | head -3
+          else
+            echo "未找到 qemu-user-static 安装行（上游可能已修），跳过"
+          fi
+
       # 可选调优：build.sh 第 146 行硬编码了 CFLAGS，环境变量注入不进去，
       # 只能在 workflow 里 sed 打补丁。匹配不到就告警跳过（默认参数同样能跑）。
       - name: Inject ARMv7 tuning into build.sh
