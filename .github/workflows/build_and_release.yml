@@ -46,19 +46,28 @@ jobs:
           restore-keys: |
             build-cache-${{ matrix.cross_host }}-
 
-      # ★ 修复：工具链容器底座升到 Ubuntu 25.10 后，qemu-user-static 变成
-      #    虚拟包（实体在 qemu-user-binfmt），build.sh 第 137 行的旧包名会直接
-      #    报 "no installation candidate" 让 CI 死在编译前。
-      #    qemu 的作用仅是编完后用 qemu-arm-static 跑 ARM 二进制做冒烟测试，
-      #    编译本身不需要它。
-      - name: Fix qemu package name (newer Ubuntu base)
+      # ★ 修复：工具链容器底座升到 Ubuntu 25.10 后 qemu 打包改名——
+      #    qemu-user-static 变虚拟包；qemu-user-binfmt 是 1.6KB 纯 binfmt 过渡包；
+      #    模拟器二进制改名为 qemu-arm（无 -static 后缀），收在 qemu-user 里。
+      #    （已实测 25.10 的 deb 包内容确认，不是猜的。）
+      #    qemu 的作用仅是编完后跑 ARM 二进制做冒烟测试，编译本身不需要它。
+      - name: Fix qemu for newer Ubuntu base (25.10+)
         run: |
+          # ① 包装：只装真正含二进制的 qemu-user
           if grep -qF 'apt install -y "qemu-user-static"' build.sh; then
-            sed -i 's|apt install -y "qemu-user-static"|apt install -y qemu-user-binfmt qemu-user|' build.sh
-            echo "patched:"; grep -n 'qemu-user' build.sh | head -3
+            sed -i 's|apt install -y "qemu-user-static"|apt install -y qemu-user|' build.sh
           else
-            echo "未找到 qemu-user-static 安装行（上游可能已修），跳过"
+            echo "::warning::未找到 qemu-user-static 安装行（上游可能已改），跳过①"
           fi
+          # ② 二进制名：qemu-arm-static → 自动探测（老底座兼容 -static，实在没有则降级跳过冒烟测试）
+          #    注意该行在 case 块里有前导空格，sed 锚点必须容忍空白
+          if grep -qF 'RUNNER_CHECKER="qemu-${TARGET_ARCH}-static"' build.sh; then
+            sed -i 's#^\s*RUNNER_CHECKER="qemu-${TARGET_ARCH}-static"\s*$#  RUNNER_CHECKER="$(command -v qemu-${TARGET_ARCH}-static || command -v qemu-${TARGET_ARCH} || echo :)"#' build.sh
+          else
+            echo "::warning::未找到 RUNNER_CHECKER 行，跳过②"
+          fi
+          echo "补丁结果："
+          grep -n 'qemu-user\|RUNNER_CHECKER' build.sh | head -6
 
       # 可选调优：build.sh 第 146 行硬编码了 CFLAGS，环境变量注入不进去，
       # 只能在 workflow 里 sed 打补丁。匹配不到就告警跳过（默认参数同样能跑）。
