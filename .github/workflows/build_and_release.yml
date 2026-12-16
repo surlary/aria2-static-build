@@ -69,6 +69,29 @@ jobs:
           echo "补丁结果："
           grep -n 'qemu-user\|RUNNER_CHECKER' build.sh | head -6
 
+      # ★ 修复：libiconv 源 ftpmirror.gnu.org 是 302 重定向器（每次随机指到不同镜像站），
+      #    稳定性极差；build.sh 还要先抓它的目录列表来"探测最新版本号"，连挂 30 次
+      #    直接搞死 CI。改成：workflow 先探测可用镜像（含国内镜像兜底），再 sed 替换基址。
+      - name: Fix libiconv download mirror
+        run: |
+          BASE=""
+          for b in "https://ftp.gnu.org/gnu" \
+                   "https://ftpmirror.gnu.org" \
+                   "https://mirrors.tuna.tsinghua.edu.cn/gnu" \
+                   "https://mirrors.cernet.edu.cn/gnu"; do
+            echo "探测 $b ..."
+            if wget -q --spider --timeout=15 --tries=1 "$b/libiconv/libiconv-1.18.tar.gz"; then
+              BASE="$b"; echo "✅ 可用: $BASE"; break
+            fi
+          done
+          if [ -z "$BASE" ]; then
+            echo "::warning::所有 libiconv 镜像探测失败，保留默认 ftpmirror（赌它运行时恢复）"
+          else
+            sed -i "s#https://ftpmirror.gnu.org/libiconv#${BASE}/libiconv#g" build.sh
+            echo "替换结果："
+            grep -n 'libiconv' build.sh | grep -E 'tag=|_url=' || true
+          fi
+
       # 可选调优：build.sh 第 146 行硬编码了 CFLAGS，环境变量注入不进去，
       # 只能在 workflow 里 sed 打补丁。匹配不到就告警跳过（默认参数同样能跑）。
       - name: Inject ARMv7 tuning into build.sh
