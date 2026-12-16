@@ -1,32 +1,29 @@
-name: "Build and Release"
+name: "Build and Release (F673AV9)"
+
+# =====================================================================
+# F673AV9 固件适配版 workflow（基于 surlary/aria2-static-build ai 分支改造）
+#
+# 目标设备：ZTE F673AV9 光猫
+#   SoC    : ZXIC ZX279128S, ARMv7 Cortex-A9
+#   ABI    : ELF32 / EABI5 / SOFT-float（e_flags = 0x05000200，真机实测）
+#   内核   : 4.19.136；设备库太老（glibc 2.26 / OpenSSL 1.0.2l / zlib 1.1.3）
+#   结论   : 必须 musl 全静态 + soft-float 工具链（arm-unknown-linux-musleabi）
+#            ★ 切勿改成 armv7-*-musleabihf（hard-float 与厂商固件 ABI 不一致）
+#   构建内容：aria2(master@b4fd7cb) + ai 分支 diff.patch（BT 文件扩展名/
+#             大小过滤等），由 build.sh 自动下载并应用，本 workflow 不改动
+# =====================================================================
 
 on:
   workflow_dispatch:
+    inputs:
+      tune_armv7:
+        description: "注入 -march=armv7-a -mtune=cortex-a9（Cortex-A9 调优；失败自动跳过，不影响兼容性）"
+        type: boolean
+        default: true
 
 jobs:
-  create-prerelease:
-    name: Create Prerelease
-    if: github.event_name == 'push' || github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-      - name: Set current date as env variable
-        run: echo "NOW=$(date --utc)" >> $GITHUB_ENV
-      - name: Delete Continuous Release
-        run: gh release delete continuous --cleanup-tag || true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create Prerelease Tag
-        id: create_prerelease_tag
-        run: |
-          gh release create continuous -p -t 'Continuous build' --notes "Building time: ${NOW}
-          - - -
-          "
-          # Make sure draft is false
-          gh release edit continuous --draft=false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  # 说明：ai 分支原本还有 create-prerelease 任务，但它 if 条件是 push/schedule，
+  # 而本 workflow 只保留 workflow_dispatch 触发 → 该任务永远不会运行，已删除。
 
   static-build-linux:
     runs-on: ubuntu-latest
@@ -35,12 +32,12 @@ jobs:
       fail-fast: false
       matrix:
         cross_host:
+          # 只保留 F673AV9 需要的目标（删掉了 aarch64，省一半 CI 时间）
           - arm-unknown-linux-musleabi
-          - aarch64-unknown-linux-musl
-        # use_libressl: [0, 1]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
       - uses: actions/cache@v4
         id: cache
         with:
@@ -48,6 +45,21 @@ jobs:
           key: build-cache-${{ matrix.cross_host }}-${{ github.sha }}
           restore-keys: |
             build-cache-${{ matrix.cross_host }}-
+
+      # 可选调优：build.sh 第 146 行硬编码了 CFLAGS，环境变量注入不进去，
+      # 只能在 workflow 里 sed 打补丁。匹配不到就告警跳过（默认参数同样能跑）。
+      - name: Inject ARMv7 tuning into build.sh
+        if: inputs.tune_armv7
+        run: |
+          TARGET_LINE='export CFLAGS="-I${CROSS_PREFIX}/include"'
+          if grep -qF "$TARGET_LINE" build.sh; then
+            sed -i 's|^export CFLAGS="-I${CROSS_PREFIX}/include"$|export CFLAGS="-I${CROSS_PREFIX}/include -march=armv7-a -mtune=cortex-a9 -Os"\nexport CXXFLAGS="-I${CROSS_PREFIX}/include -march=armv7-a -mtune=cortex-a9 -Os"|' build.sh
+            echo "已注入 ARMv7 调优："
+            grep -n 'march=armv7-a' build.sh
+          else
+            echo "::warning::build.sh 的 CFLAGS 导出行已变化，跳过调优注入（不影响兼容性，仅少架构级优化）"
+          fi
+
       - name: compile
         env:
           CROSS_HOST: "${{ matrix.cross_host }}"
@@ -58,19 +70,49 @@ jobs:
             echo "ARIA2_VER=${ARIA2_VER}" >> $GITHUB_ENV
           fi
           "${GITHUB_WORKSPACE}/build.sh"
+
+      # ★ 新增：F673AV9 ABI 硬校验。不过就红 CI，不把不能跑的包发出去。
+      - name: Verify F673AV9 ABI compatibility
+        run: |
+          apt update && apt install -y binutils file
+          BIN=$(ls "${GITHUB_WORKSPACE}"/aria2c* | head -1)
+          echo "检查对象: $BIN"
+          file "$BIN"
+          file "$BIN" | grep -q "ELF 32-bit LSB" || { echo "::error::不是 ELF32"; exit 1; }
+          file "$BIN" | grep -q "ARM" || { echo "::error::不是 ARM"; exit 1; }
+          readelf -h "$BIN" | grep -E "Flags:.*0x5000200" \
+            || { echo "::error::e_flags != 0x05000200（需要 EABI5|soft-float）"; readelf -h "$BIN" | grep Flags; exit 1; }
+          if readelf -d "$BIN" 2>/dev/null | grep -q NEEDED; then
+            echo "::error::不是全静态（存在 NEEDED 动态依赖）"; readelf -d "$BIN" | grep NEEDED; exit 1
+          fi
+          echo "✅ ABI 校验通过：ELF32 / ARM / EABI5 soft-float / 全静态"
+
       - name: zip archiving
         env:
           CROSS_HOST: "${{ matrix.cross_host }}"
-          # USE_LIBRESSL: "${{ matrix.use_libressl }}"
         run: |
-          apt install -y zip
-          if [ x"${USE_LIBRESSL}" = x"1" ]; then
-            ARCHIVE_NAME="aria2-${CROSS_HOST//-unknown/}_libressl_static.zip"
-          else
-            ARCHIVE_NAME="aria2-${CROSS_HOST//-unknown/}_static.zip"
-          fi
+          apt update && apt install -y zip wget ca-certificates
+          cd "${GITHUB_WORKSPACE}"
+          # ★ 新增：设备 /etc/ca.crt 只有 1 张 ZTE 自签证书（无公共 CA bundle），
+          #    aria2 拉 HTTPS 必须自带 cacert.pem，随包附上
+          wget -qO cacert.pem https://curl.se/ca/cacert.pem
+          # ★ 新增：按设备环境调优的默认配置（tmpfs/jffs2 上禁用 falloc 等）
+          printf '%s\n' \
+            '# F673AV9 (ZX279128S) 推荐配置' \
+            'ca-certificate=./cacert.pem' \
+            'continue=true' \
+            'max-connection-per-server=8' \
+            'split=8' \
+            'min-split-size=1M' \
+            'file-allocation=none' \
+            'check-certificate=true' \
+            '# RPC（按需开启，例如配合 OSGi launcher bundle）：' \
+            '# enable-rpc=true' \
+            '# rpc-listen-port=6800' \
+            > aria2.conf
+          ARCHIVE_NAME="aria2-f673av9-${CROSS_HOST//-unknown/}_static.zip"
           echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> $GITHUB_ENV
-          zip -j9v "/tmp/${ARCHIVE_NAME}" "${GITHUB_WORKSPACE}"/aria2c*
+          zip -j9 "/tmp/${ARCHIVE_NAME}" "${GITHUB_WORKSPACE}"/aria2c* cacert.pem aria2.conf build_info.md
           ls -lh "/tmp/${ARCHIVE_NAME}"
         shell: bash
 
