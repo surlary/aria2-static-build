@@ -168,3 +168,11 @@ jobs:
           name: ${{ env.ARCHIVE_NAME }}
           path: |
             /tmp/${{ env.ARCHIVE_NAME }}
+            
+      - name: Upload Github Assets
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: /tmp/${{ env.ARCHIVE_NAME }}
+          name: aria2 ${{ env.ARIA2_VER }} static release
+          append_body: false
