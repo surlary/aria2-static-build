@@ -169,10 +169,12 @@ jobs:
           path: |
             /tmp/${{ env.ARCHIVE_NAME }}
             
-      - name: Upload Github Assets
+      - name: Upload prerelease assets
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: /tmp/${{ env.ARCHIVE_NAME }}
-          name: aria2 ${{ env.ARIA2_VER }} static release
+          name: aria2 ${{ env.ARIA2_VER }} static prerelease
+          prerelease: true
+          files: |
+            /tmp/${{ env.ARCHIVE_NAME }}
           append_body: false
