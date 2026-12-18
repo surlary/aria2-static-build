@@ -175,6 +175,7 @@ jobs:
         with:
           name: aria2 ${{ env.ARIA2_VER }} static prerelease
           prerelease: true
+          tag_name: ${{ github.ref_name }}
           files: |
             /tmp/${{ env.ARCHIVE_NAME }}
           append_body: false
